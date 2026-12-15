@@ -1,0 +1,17 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "aleph-domain"
+description = "Core domain identifiers, fixed-point newtypes, deterministic clocks, and lock-free latency histograms"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,21 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+[package]
+name = "aleph-exec"
+description = "Venue-agnostic execution core: UnifiedOms, ExecutionJournal, PreTradeRiskPipeline, CancelLeaseSupervisor, Typestate, and VenueGateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+aleph-domain.workspace = true
+anyhow.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

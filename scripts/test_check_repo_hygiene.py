@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+"""Unit tests for repository hygiene, Claude settings policy, signer SHA-256, and LOC ratchet."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from check_repo_hygiene import (  # noqa: E402
+    EXPECTED_INVENTORY_MM_SHA256,
+    EXPECTED_SIGNER_SHA256,
+    run_hygiene_checks,
+)
+
+
+def _seed_base_repo(
+    root: Path,
+    *,
+    max_new_file_lines: int = 800,
+    extra_ceilings: dict[str, int] | None = None,
+) -> None:
+    (root / "src" / "native").mkdir(parents=True)
+    shutil.copy2(
+        REPO_ROOT / "src" / "native" / "lighter-signer-linux-amd64.so",
+        root / "src" / "native" / "lighter-signer-linux-amd64.so",
+    )
+    (root / "src" / "strategy").mkdir(parents=True)
+    mm_src = REPO_ROOT / "src" / "strategy" / "inventory_neutral_mm.rs"
+    shutil.copy2(mm_src, root / "src" / "strategy" / "inventory_neutral_mm.rs")
+    mm_lines = len(mm_src.read_bytes().splitlines())
+
+    ceilings: dict[str, int] = {}
+    if max_new_file_lines < mm_lines:
+        ceilings["src/strategy/inventory_neutral_mm.rs"] = mm_lines
+    if extra_ceilings:
+        ceilings.update(extra_ceilings)
+
+    (root / ".claude").mkdir(parents=True)
+    (root / ".claude" / "settings.json").write_text(
+        json.dumps({"permissions": {"allow": ["Bash(make test)"], "deny": ["Read(.env*)"]}}),
+        encoding="utf-8",
+    )
+    (root / "scripts").mkdir(parents=True)
+    (root / "scripts" / "file_size_ratchet.json").write_text(
+        json.dumps({"max_new_file_lines": max_new_file_lines, "grandfathered_ceilings": ceilings}),
+        encoding="utf-8",
+    )
+
+
+class RepoHygieneTests(unittest.TestCase):
+    def test_real_repository_passes_hygiene_checks(self) -> None:
+        violations = run_hygiene_checks(REPO_ROOT)
+        self.assertEqual(violations, [])
+
+    def test_ratchet_blocks_file_growth_and_oversized_new_file_in_src_and_crates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_base_repo(root, max_new_file_lines=5, extra_ceilings={"src/big.rs": 10})
+            (root / "src" / "big.rs").write_text("fn a() {}\n" * 11, encoding="utf-8")
+            (root / "src" / "new_huge.rs").write_text("fn b() {}\n" * 6, encoding="utf-8")
+            (root / "crates" / "aleph-foo" / "src").mkdir(parents=True)
+            (root / "crates" / "aleph-foo" / "src" / "lib.rs").write_text("fn c() {}\n" * 6, encoding="utf-8")
+
+            violations = run_hygiene_checks(root)
+            self.assertEqual(len(violations), 3)
+            joined = "\n".join(violations)
+            self.assertIn("src/big.rs", joined)
+            self.assertIn("src/new_huge.rs", joined)
+            self.assertIn("crates/aleph-foo/src/lib.rs", joined)
+
+    def test_git_ratchet_covers_new_rust_files_outside_src_and_crates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_base_repo(root, max_new_file_lines=5)
+            subprocess.run(["git", "init", "--quiet", str(root)], check=True)
+            (root / ".gitignore").write_text("target/\n.agent-state/\n", encoding="utf-8")
+            for rel in ("tests/future.rs", "examples/future.rs", "target/generated.rs", ".agent-state/local.rs"):
+                path = root / rel
+                path.parent.mkdir()
+                path.write_text("fn a() {}\n" * 6, encoding="utf-8")
+
+            violations = run_hygiene_checks(root)
+
+            self.assertEqual(len(violations), 2)
+            self.assertIn("examples/future.rs: 6 LOC exceeds", violations[0])
+            self.assertIn("tests/future.rs: 6 LOC exceeds", violations[1])
+
+    def test_git_index_rejects_local_handoff_and_agent_state_without_reading_contents(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_base_repo(root)
+            subprocess.run(["git", "init", "--quiet", str(root)], check=True)
+            (root / ".gitignore").write_text("AGENT_HANDOFF.md\n.agent-state/\n", encoding="utf-8")
+            forbidden_paths = ("AGENT_HANDOFF.md", ".agent-state/local.rs", "docs/.agent-state/archive.md")
+            for rel in forbidden_paths:
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("synthetic local-only content\n", encoding="utf-8")
+
+            self.assertEqual(run_hygiene_checks(root), [])
+
+            subprocess.run(["git", "-C", str(root), "add", "-f", "--", *forbidden_paths], check=True)
+            # The index still holds the entries when the files disappear from the worktree.
+            for rel in forbidden_paths:
+                (root / rel).unlink()
+
+            violations = run_hygiene_checks(root)
+            self.assertEqual(len(violations), len(forbidden_paths))
+            for rel in forbidden_paths:
+                self.assertIn(f"local-only path in Git index: {rel!r}", violations)
+            self.assertNotIn("synthetic local-only content", "\n".join(violations))
+
+    def test_ratchet_enforces_deleted_and_shrunk_grandfathered_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_base_repo(
+                root,
+                max_new_file_lines=10,
+                extra_ceilings={
+                    "src/deleted.rs": 20,
+                    "src/shrunk.rs": 100,
+                    "src/stable.rs": 100,
+                },
+            )
+            # 89 < int(100 * 0.90) = 90 -> fails; 90 == int(100 * 0.90) -> passes
+            (root / "src" / "shrunk.rs").write_text("fn x() {}\n" * 89, encoding="utf-8")
+            (root / "src" / "stable.rs").write_text("fn y() {}\n" * 90, encoding="utf-8")
+
+            violations = run_hygiene_checks(root)
+            self.assertEqual(len(violations), 2)
+            joined = "\n".join(violations)
+            self.assertIn("src/deleted.rs: grandfathered ratchet entry missing", joined)
+            self.assertIn("src/shrunk.rs: 89 LOC dropped >10%", joined)
+            self.assertNotIn("src/stable.rs", joined)
+
+    def test_blocks_forbidden_claude_allow_rules_signer_and_mm_mismatch(self) -> None:
+        self.assertEqual(len(EXPECTED_SIGNER_SHA256), 64)
+        self.assertEqual(len(EXPECTED_INVENTORY_MM_SHA256), 64)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_base_repo(root)
+            (root / "src" / "native" / "lighter-signer-linux-amd64.so").write_bytes(b"corrupted")
+            (root / "src" / "strategy" / "inventory_neutral_mm.rs").write_text("// tampered\n", encoding="utf-8")
+            (root / ".claude" / "settings.json").write_text(
+                json.dumps({"permissions": {"allow": ["Bash(make:*)"], "deny": []}}),
+                encoding="utf-8",
+            )
+            violations = run_hygiene_checks(root)
+            joined = "\n".join(violations)
+            self.assertIn("signer SHA-256 mismatch", joined)
+            self.assertIn("inventory_neutral_mm.rs SHA-256 mismatch", joined)
+            self.assertIn("permissions.deny must be non-empty", joined)
+            self.assertIn("Bash(make:*)", joined)
+
+    def test_hygiene_blocks_raw_error_for_status_in_lighter_and_runner_prod_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_base_repo(root)
+            (root / "src" / "exchanges" / "lighter").mkdir(parents=True)
+            (root / "src" / "runtime" / "runners" / "demo" / "tests").mkdir(parents=True)
+
+            # Prod violations in both prefixes
+            (root / "src" / "exchanges" / "lighter" / "bad.rs").write_text(
+                "async fn f(r: reqwest::Response) { let _ = r.error_for_status(); }\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "runtime" / "runners" / "demo" / "bad_runner.rs").write_text(
+                "// .error_for_status() in comment is fine\n"
+                "async fn g(r: reqwest::Response) {\n"
+                "    let _ = r.error_for_status();\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # Allowed: #[cfg(test)], *_tests.rs, tests/*.rs
+            (root / "src" / "exchanges" / "lighter" / "ok_mod.rs").write_text(
+                "fn prod() {}\n"
+                "#[cfg(test)]\n"
+                "mod tests { fn t(r: reqwest::Response) { let _ = r.error_for_status(); } }\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "exchanges" / "lighter" / "ok_tests.rs").write_text(
+                "fn t(r: reqwest::Response) { let _ = r.error_for_status(); }\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "runtime" / "runners" / "demo" / "tests" / "fake.rs").write_text(
+                "fn t(r: reqwest::Response) { let _ = r.error_for_status(); }\n",
+                encoding="utf-8",
+            )
+
+            violations = run_hygiene_checks(root)
+            self.assertEqual(len(violations), 2)
+            joined = "\n".join(violations)
+            self.assertIn("src/exchanges/lighter/bad.rs:1", joined)
+            self.assertIn("src/runtime/runners/demo/bad_runner.rs:3", joined)
+            self.assertNotIn("ok_mod.rs", joined)
+            self.assertNotIn("ok_tests.rs", joined)
+            self.assertNotIn("fake.rs", joined)
+
+    def test_debug_secret_field_scanner_blocks_leaks_and_allows_manual_debug_and_benign_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _seed_base_repo(root)
+            (root / "src" / "auth").mkdir(parents=True)
+
+            # 1. Braced struct with sensitive field -> MUST FAIL
+            (root / "src" / "auth" / "leak_struct.rs").write_text(
+                "#[derive(Debug)]\n"
+                "pub struct Leak {\n"
+                "    pub api_secret: String,\n"
+                "    pub seed: u64,\n"
+                "    pub key_index: u32,\n"
+                "    pub api_key_index: i64,\n"
+                "    pub token_bucket: f64,\n"
+                "    pub quote_token: String,\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            # 2. Enum struct variant and tuple variant with sensitive names -> MUST FAIL
+            (root / "src" / "auth" / "leak_enum.rs").write_text(
+                "#[derive(Clone, Debug)]\n"
+                "pub enum Bad {\n"
+                "    Public { seed: u64 },\n"
+                "    Auth { private_key: String, account: u64 },\n"
+                "    AccessToken(String),\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            # 3. Tuple struct with sensitive name -> MUST FAIL
+            (root / "src" / "auth" / "leak_tuple.rs").write_text(
+                "#[derive(Clone, std::fmt::Debug)]\n"
+                "pub struct SigningKey(pub [u8; 32]);\n",
+                encoding="utf-8",
+            )
+
+            # 4. Manual impl fmt::Debug without #[derive(Debug)] -> MUST PASS
+            (root / "src" / "auth" / "manual_ok.rs").write_text(
+                "use std::fmt;\n"
+                "#[derive(Clone)]\n"
+                "pub struct SafeCreds {\n"
+                "    api_secret: String,\n"
+                "    private_key: String,\n"
+                "    passphrase: String,\n"
+                "}\n"
+                "impl fmt::Debug for SafeCreds {\n"
+                "    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n"
+                "        f.write_str(\"SafeCreds(<redacted>)\")\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            # 5. Benign fields + #[cfg(test)] block + *_tests.rs -> MUST PASS
+            (root / "src" / "auth" / "benign_ok.rs").write_text(
+                "#[derive(Debug, Clone)]\n"
+                "pub struct PublicCfg {\n"
+                "    pub seed: u64,\n"
+                "    pub key_index: u32,\n"
+                "    pub api_key_index: Option<i64>,\n"
+                "    pub token_bucket: f64,\n"
+                "    pub quote_token: String,\n"
+                "}\n"
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                "    #[derive(Debug)]\n"
+                "    struct TestOnly { api_secret: String }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "auth" / "leak_tests.rs").write_text(
+                "#[derive(Debug)]\n"
+                "struct IgnoredTestLeak { password: String }\n",
+                encoding="utf-8",
+            )
+
+            # 6. Orbit P1-2 edge cases: where Fn(...), cfg_attr(..., derive(Debug)),
+            #    tuple wrapper around secret type, enum tuple variant wrapping secret type, macro_rules!
+            (root / "src" / "auth" / "edge_leaks.rs").write_text(
+                "#[derive(Debug)]\n"
+                "pub struct WithWhere<T> where T: Fn(u8) -> u8 {\n"
+                "    pub signing_key: T,\n"
+                "}\n"
+                "#[cfg_attr(not(test), derive(Clone, Debug))]\n"
+                "pub struct CfgAttrLeak {\n"
+                "    pub private_key: String,\n"
+                "}\n"
+                "#[cfg_attr(test, derive(Debug))]\n"
+                "pub struct TestOnlyCfgAttr {\n"
+                "    pub private_key: String,\n"
+                "}\n"
+                "#[derive(Debug)]\n"
+                "pub struct AuthCreds(pub SigningKey);\n"
+                "#[derive(Debug)]\n"
+                "pub enum AuthPayload {\n"
+                "    Key(PrivateKey),\n"
+                "}\n"
+                "macro_rules! gen_secret {\n"
+                "    ($vis:vis struct $name:ident) => {\n"
+                "        #[derive(Debug)]\n"
+                "        $vis struct $name {\n"
+                "            pub api_secret: String,\n"
+                "        }\n"
+                "    };\n"
+                "}\n",
+                encoding="utf-8",
+            )
+
+            violations = run_hygiene_checks(root)
+            joined = "\n".join(violations)
+            self.assertEqual(len(violations), 9, msg=joined)
+            self.assertIn("src/auth/leak_struct.rs:3: `Leak.api_secret`", joined)
+            self.assertIn("src/auth/leak_enum.rs:4: `Bad::Auth.private_key`", joined)
+            self.assertIn("src/auth/leak_enum.rs:5: enum tuple variant `Bad::AccessToken`", joined)
+            self.assertIn("src/auth/leak_tuple.rs:2: tuple struct `SigningKey`", joined)
+            self.assertIn("src/auth/edge_leaks.rs:3: `WithWhere.signing_key`", joined)
+            self.assertIn("src/auth/edge_leaks.rs:7: `CfgAttrLeak.private_key`", joined)
+            self.assertIn("src/auth/edge_leaks.rs:14: `AuthCreds.0`", joined)
+            self.assertIn("src/auth/edge_leaks.rs:17: `AuthPayload::Key.0`", joined)
+            self.assertIn("src/auth/edge_leaks.rs:23: `$name.api_secret`", joined)
+            self.assertNotIn("TestOnlyCfgAttr", joined)
+            self.assertNotIn("manual_ok.rs", joined)
+            self.assertNotIn("benign_ok.rs", joined)
+            self.assertNotIn("leak_tests.rs", joined)
+            self.assertNotIn("api_key_index", joined)
+            self.assertNotIn("quote_token", joined)
+            self.assertNotIn("token_bucket", joined)
+
+
+if __name__ == "__main__":
+    unittest.main()

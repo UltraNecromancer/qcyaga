@@ -1,0 +1,35 @@
+[Unit]
+Description=AlephTX Arcus <-> Hyperliquid HIP-3 basis strategy (manual start)
+Wants=network-online.target
+After=network-online.target
+OnFailure=aleph-tx-alert@%n.service
+ConditionPathExists=/etc/aleph-tx/arcus_xyz_basis.toml
+
+[Service]
+# MiFID II RTS 6 Art. 15(3): Automated trading systems must remain disabled after
+# triggering kill-switch / daily-loss / throttle / reconciliation halts until a
+# human operator investigates and manually clears the lock. Keep auto-restart
+# disabled (manual start only) so a halted session never loops back into live quoting.
+User=aleph-tx-trader
+Group=aleph-tx-trader
+SupplementaryGroups=aleph-tx
+# Core layout (4+ vCPU): Feeder=0, Live=1 (Track 01/03), ArcusXYZ=2 (Track 02), Track03=3.
+# Decoupled from Core 1 so Track 02 never contends with aleph-tx-live.
+# On a 2-vCPU VM, add a systemd drop-in (`systemctl edit aleph-tx-arcus-xyz`) with CPUAffinity=1.
+CPUAffinity=2
+LimitMEMLOCK=infinity
+StateDirectory=aleph-tx-arcus-xyz
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/aleph-tx-arcus-xyz
+Environment=LD_LIBRARY_PATH=/opt/aleph-tx/current/lib
+Environment=ALEPH_TELEMETRY_DIR=/var/lib/aleph-tx-telemetry
+ReadWritePaths=/var/lib/aleph-tx-telemetry /var/lib/aleph-tx/locks
+ExecStartPre=/opt/aleph-tx/current/release-lock-exec.sh /opt/aleph-tx/current/bin/arcus_xyz_basis --check /etc/aleph-tx/arcus_xyz_basis.toml
+ExecStartPre=/opt/aleph-tx/current/release-lock-exec.sh /opt/aleph-tx/current/bin/arcus_xyz_basis --canary-preflight /etc/aleph-tx/arcus_xyz_basis.toml --env /etc/aleph-tx/arcus_xyz_basis.env
+ExecStart=/opt/aleph-tx/current/release-lock-exec.sh /opt/aleph-tx/current/bin/arcus_xyz_basis --canary /etc/aleph-tx/arcus_xyz_basis.toml --env /etc/aleph-tx/arcus_xyz_basis.env --confirm-live-canary
+KillMode=mixed
+TimeoutStopSec=45
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true

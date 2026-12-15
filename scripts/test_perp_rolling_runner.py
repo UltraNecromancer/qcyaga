@@ -1,0 +1,638 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+import json
+import os
+import signal
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _test_tmp import exec_safe_tempdir  # noqa: E402
+from perp_rolling_runner import run_rolling_loop
+
+
+class PerpRollingRunnerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = exec_safe_tempdir()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+
+    def _make_fake_perp_capture(self, script_path: Path, *, fail_first: bool = False) -> None:
+        marker = self.root / "failed_once.flag"
+        code = f"""#!{sys.executable}
+import gzip, json, pathlib, sys
+
+args = sys.argv[1:]
+out_idx = args.index("-output") + 1
+out_path = pathlib.Path(args[out_idx])
+
+fail_first = {fail_first!r}
+marker = pathlib.Path({str(marker)!r})
+if fail_first and not marker.exists():
+    marker.write_text("1")
+    out_path.write_bytes(b"corrupt-partial")
+    sys.exit(2)
+
+t0 = 1_800_000_000_000
+origin = t0 * 1_000_000 - 10_000_000
+run_id = "11223344556677889900aabbccddeeff"
+rows = [
+    {{
+        "source": "binance",
+        "event": "message",
+        "market": "BTCUSDT",
+        "received_at_ms": t0 + 10,
+        "available_at_ms": t0 + 11,
+        "capture_timing": {{
+            "run_id": run_id,
+            "sequence": 1,
+            "connection_epoch": 1,
+            "receipt_wall_ns": (t0 + 10) * 1_000_000 + 100,
+            "receipt_monotonic_ns": (t0 + 10) * 1_000_000 + 100 - origin,
+            "available_wall_ns": (t0 + 11) * 1_000_000 + 200,
+            "available_monotonic_ns": (t0 + 11) * 1_000_000 + 200 - origin,
+        }},
+        "payload": {{"e": "bookTicker", "s": "BTCUSDT", "b": "90000.0", "B": "1", "a": "90000.5", "A": "2"}},
+    }},
+    {{
+        "source": "collector",
+        "event": "end",
+        "received_at_ms": t0 + 50,
+        "available_at_ms": t0 + 51,
+        "capture_timing": {{
+            "run_id": run_id,
+            "sequence": 2,
+            "connection_epoch": 0,
+            "receipt_wall_ns": (t0 + 50) * 1_000_000 + 100,
+            "receipt_monotonic_ns": (t0 + 50) * 1_000_000 + 100 - origin,
+            "available_wall_ns": (t0 + 51) * 1_000_000 + 200,
+            "available_monotonic_ns": (t0 + 51) * 1_000_000 + 200 - origin,
+        }},
+    }},
+]
+with gzip.open(out_path, "wt", encoding="utf-8") as fh:
+    for r in rows:
+        fh.write(json.dumps(r) + "\\n")
+"""
+        script_path.write_text(code, encoding="utf-8")
+        os.chmod(script_path, stat.S_IRWXU)
+
+    def test_rolling_loop_sweeps_orphans_quarantines_failures_and_seals_monotonic_windows(self) -> None:
+        out_dir = self.root / "crypto"
+        quar_dir = self.root / "quarantine"
+        out_dir.mkdir()
+        quar_dir.mkdir()
+        # Simulate a prior SIGKILL during quarantine hashing: .partial in quarantine_dir with no manifest yet!
+        unmanifested = quar_dir / "tokyo-crypto-20261114T120000Z-w00.ndjson.gz.partial"
+        unmanifested.write_bytes(b"sigkill-interrupted-quarantine-bytes")
+        # Leftover orphan from prior crash at w01 -> swept to quarantine, next window starts at w02!
+        orphan = out_dir / "tokyo-crypto-20261115T000000Z-w01.ndjson.gz.partial"
+        orphan.write_bytes(b"leftover-crash-bytes")
+
+        fake_bin = self.root / "fake_perp_capture.py"
+        self._make_fake_perp_capture(fake_bin, fail_first=True)
+        flywheel_py = Path(__file__).resolve().parent / "flywheel_sync.py"
+
+        summary = run_rolling_loop(
+            stream_name="crypto",
+            output_dir=out_dir,
+            quarantine_dir=quar_dir,
+            perp_capture_bin=fake_bin,
+            flywheel_script=flywheel_py,
+            capture_args=["-binance", "BTCUSDT"],
+            window_duration="5s",
+            collector_region="tokyo",
+            split_role="selection_dev",
+            remote_dir="",
+            max_windows=2,
+            failure_backoff_secs=0.05,
+        )
+        # 1 unmanifested quarantine backfilled (w00), 1 orphan swept (w01),
+        # 1 failed attempt quarantined (w02), then w03 completed cleanly!
+        self.assertEqual(
+            summary["quarantine_manifests_backfilled"],
+            ["tokyo-crypto-20261114T120000Z-w00.quarantine_manifest.json"],
+        )
+        self.assertTrue(
+            (quar_dir / "tokyo-crypto-20261114T120000Z-w00.quarantine_manifest.json").exists()
+        )
+        self.assertEqual(len(summary["orphaned_swept"]), 1)
+        self.assertEqual(len(summary["quarantined_windows"]), 1)
+        self.assertTrue(summary["quarantined_windows"][0].endswith("-w02.ndjson.gz.partial"))
+        self.assertEqual(len(summary["completed_windows"]), 1)
+        w3_name = summary["completed_windows"][0]
+        self.assertTrue(w3_name.endswith("-w03.ndjson.gz"))
+        self.assertTrue((out_dir / w3_name).exists())
+        self.assertTrue((out_dir / f"{w3_name}.bronze_manifest.json").exists())
+
+    def test_low_free_space_leaves_orphans_in_place_and_stops_without_launch(self) -> None:
+        out_dir = self.root / "crypto"
+        out_dir.mkdir()
+        quar_dir = self.root / "quarantine"
+        orphan = out_dir / "tokyo-crypto-20261115T000000Z-w01.ndjson.gz.partial"
+        orphan.write_bytes(b"leftover-crash-bytes")
+
+        notices = []
+        # Root-reserved blocks remain free while the capture user is out of space.
+        disk = SimpleNamespace(f_bavail=0, f_bfree=2_000_000, f_frsize=4096)
+        with (
+            mock.patch("perp_rolling_runner.os.statvfs", return_value=disk),
+            mock.patch("perp_rolling_runner.time.sleep", side_effect=lambda _: signal.raise_signal(signal.SIGTERM)),
+            mock.patch(
+                "perp_rolling_runner.subprocess.Popen",
+                side_effect=AssertionError("launched under disk pressure"),
+            ),
+        ):
+            summary = run_rolling_loop(
+                stream_name="crypto",
+                output_dir=out_dir,
+                quarantine_dir=quar_dir,
+                perp_capture_bin=self.root / "unused_capture",
+                flywheel_script=self.root / "unused_shipper",
+                capture_args=["-binance", "BTCUSDT"],
+                max_windows=1,
+                chronyc_fn=dict,
+                cpu_stat_fn=dict,
+                notify_fn=lambda message: notices.append(message) or True,
+            )
+
+        self.assertTrue(orphan.is_file())
+        self.assertFalse(quar_dir.exists())
+        self.assertEqual(summary["orphaned_swept"], [])
+        self.assertEqual(summary["completed_windows"], [])
+        self.assertEqual((notices[0], notices[-1]), (b"READY=1", b"STOPPING=1"))
+
+    def test_rolling_capture_waits_for_space_at_start_and_between_windows(self) -> None:
+        gib = 1 << 30
+        available_bytes = gib - 1
+        waits = []
+        health_reads = 0
+        out_dir = self.root / "new_crypto"
+        fake_bin = self.root / "fake_perp_capture.py"
+        fake_shipper = self.root / "noop_flywheel.py"
+        self._make_fake_perp_capture(fake_bin)
+        fake_shipper.write_text("", encoding="utf-8")
+
+        def free_space(path):
+            if not path.exists():
+                raise FileNotFoundError(path)
+            return SimpleNamespace(f_bavail=available_bytes, f_frsize=1)
+
+        def allow_progress(message):
+            nonlocal available_bytes
+            if message.startswith(b"STATUS=Waiting"):
+                waits.append(len(list(out_dir.glob("*.ndjson.gz"))))
+                available_bytes = gib
+            return True
+
+        def capture_health():
+            nonlocal health_reads, available_bytes
+            health_reads += 1
+            if health_reads == 2:
+                available_bytes = gib - 1
+            return {}
+
+        with mock.patch("perp_rolling_runner.os.statvfs", side_effect=free_space):
+            summary = run_rolling_loop(
+                stream_name="crypto",
+                output_dir=out_dir,
+                quarantine_dir=self.root / "quarantine",
+                perp_capture_bin=fake_bin,
+                flywheel_script=fake_shipper,
+                capture_args=["-binance", "BTCUSDT"],
+                max_windows=2,
+                min_start_free_gib=1,
+                failure_backoff_secs=0.01,
+                chronyc_fn=capture_health,
+                cpu_stat_fn=dict,
+                notify_fn=allow_progress,
+            )
+        self.assertEqual(waits, [0, 1])
+        self.assertEqual(len(summary["completed_windows"]), 2)
+
+    def test_oasis_installed_script_subset_is_self_contained(self):
+        import re
+        import shutil
+        import subprocess
+
+        repo_root = Path(__file__).resolve().parents[1]
+        install_sh = (repo_root / "deploy" / "oasis" / "install.sh").read_text(encoding="utf-8")
+        match = re.search(r"scripts/\{([^}]+)\}\.py", install_sh)
+        assert match is not None
+        installed = [name.strip() for name in match.group(1).split(",")]
+        with exec_safe_tempdir() as tmpdir:
+            isolated = Path(tmpdir) / "isolated_scripts"
+            isolated.mkdir()
+            for name in installed:
+                shutil.copy2(repo_root / "scripts" / f"{name}.py", isolated / f"{name}.py")
+            for entry, args in (
+                ("perp_rolling_runner.py", ["--help"]),
+                ("flywheel_sync.py", ["ship-public", "--help"]),
+            ):
+                with self.subTest(entry=entry):
+                    proc = subprocess.run(
+                        [sys.executable, "-E", "-S", "-B", str(isolated / entry), *args],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+    def test_oasis_capture_units_guard_against_needrestart_and_short_stop_timeouts(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        nr_conf = (repo_root / "deploy" / "oasis" / "50-aleph-tx-needrestart.conf").read_text(encoding="utf-8")
+        self.assertIn("perp-capture-", nr_conf)
+        self.assertIn("$nrconf{override_rc}", nr_conf)
+        for stream in ("bulk", "crypto", "rwa"):
+            unit_txt = (
+                repo_root / "deploy" / "oasis" / f"aleph-perp-capture-{stream}.service"
+            ).read_text(encoding="utf-8")
+            self.assertIn("TimeoutStopSec=120", unit_txt)
+
+    def test_backfill_quarantine_is_stream_scoped_and_ignores_concurrent_manifest(self) -> None:
+        from perp_rolling_runner import WINDOW_RE, backfill_missing_quarantine_manifests
+
+        win_match = WINDOW_RE.search("tokyo-rwa-20261116T000000Z-w07.01.jsonl.zst")
+        assert win_match is not None
+        self.assertEqual(win_match.group(1), "07")
+        quar_dir = self.root / "shared_quarantine"
+        quar_dir.mkdir()
+        crypto_partial = quar_dir / "tokyo-crypto-20261116T000000Z-w01.ndjson.gz.partial"
+        rwa_partial = quar_dir / "tokyo-rwa-20261116T000000Z-w01.ndjson.gz.partial"
+        crypto_partial.write_bytes(b"crypto-bytes")
+        rwa_partial.write_bytes(b"rwa-bytes")
+
+        created = backfill_missing_quarantine_manifests(
+            quar_dir, collector_region="tokyo", stream_name="crypto"
+        )
+        self.assertEqual(created, ["tokyo-crypto-20261116T000000Z-w01.quarantine_manifest.json"])
+        self.assertFalse((quar_dir / "tokyo-rwa-20261116T000000Z-w01.quarantine_manifest.json").exists())
+
+        # Re-running (or racing with another process after exists() check) stays idempotent.
+        self.assertEqual(
+            backfill_missing_quarantine_manifests(
+                quar_dir, collector_region="tokyo", stream_name="crypto"
+            ),
+            [],
+        )
+
+    def test_chronyc_and_cgroup_cpu_stat_window_health_snapshots(self) -> None:
+        import subprocess
+
+        from perp_rolling_runner import (
+            collect_cgroup_cpu_stat,
+            collect_chronyc_tracking,
+            compute_cpu_stat_delta,
+        )
+
+        sample_chronyc = (
+            "Reference ID    : A9FEA97B (metadata.google.internal)\n"
+            "Stratum         : 3\n"
+            "System time     : 0.000012345 seconds slow of NTP time\n"
+            "Last offset     : -0.000004567 seconds\n"
+            "RMS offset      : 0.000015000 seconds\n"
+            "Leap status     : Normal\n"
+        )
+        fake_proc = subprocess.CompletedProcess(["chronyc", "tracking"], 0, stdout=sample_chronyc, stderr="")
+        parsed_chronyc = collect_chronyc_tracking(runner=lambda *a, **kw: fake_proc)
+        self.assertEqual(parsed_chronyc["status"], "ok")
+        self.assertEqual(parsed_chronyc["stratum"], "3")
+        self.assertEqual(parsed_chronyc["leap_status"], "Normal")
+
+        cg_root = self.root / "cgroup"
+        unit_cg = cg_root / "system.slice" / "aleph-perp-capture-rwa.service"
+        unit_cg.mkdir(parents=True)
+        cpu_stat_file = unit_cg / "cpu.stat"
+        cpu_stat_file.write_text(
+            "usage_usec 100000\nuser_usec 70000\nsystem_usec 30000\n"
+            "nr_periods 50\nnr_throttled 4\nthrottled_usec 25000\n",
+            encoding="utf-8",
+        )
+        proc_cg = self.root / "proc_cgroup"
+        proc_cg.write_text("0::/system.slice/aleph-perp-capture-rwa.service\n", encoding="utf-8")
+
+        pre_cpu = collect_cgroup_cpu_stat(proc_cgroup_path=proc_cg, cgroup_root=cg_root)
+        self.assertEqual(pre_cpu["status"], "ok")
+        self.assertEqual(pre_cpu["nr_throttled"], 4)
+        self.assertEqual(pre_cpu["throttled_usec"], 25000)
+
+        cpu_stat_file.write_text(
+            "usage_usec 220000\nnr_periods 100\nnr_throttled 7\nthrottled_usec 40000\n",
+            encoding="utf-8",
+        )
+        post_cpu = collect_cgroup_cpu_stat(proc_cgroup_path=proc_cg, cgroup_root=cg_root)
+        delta = compute_cpu_stat_delta(pre_cpu, post_cpu)
+        self.assertEqual(delta, {"nr_throttled": 3, "throttled_usec": 15000, "usage_usec": 120000})
+
+        out_dir = self.root / "rwa"
+        quar_dir = self.root / "quarantine"
+        fake_bin = self.root / "fake_capture.py"
+        self._make_fake_perp_capture(fake_bin, fail_first=False)
+        flywheel_py = Path(__file__).resolve().parent / "flywheel_sync.py"
+        cpu_calls = [pre_cpu, post_cpu]
+        summary = run_rolling_loop(
+            stream_name="rwa",
+            output_dir=out_dir,
+            quarantine_dir=quar_dir,
+            perp_capture_bin=fake_bin,
+            flywheel_script=flywheel_py,
+            capture_args=["-arcus-ws", "NVDA-USD"],
+            window_duration="5s",
+            collector_region="tokyo",
+            split_role="selection_dev",
+            remote_dir="",
+            max_windows=1,
+            chronyc_fn=lambda: parsed_chronyc,
+            cpu_stat_fn=lambda: cpu_calls.pop(0),
+        )
+        self.assertEqual(len(summary["window_health_snapshots"]), 1)
+        health_file = out_dir / summary["window_health_snapshots"][0]
+        self.assertTrue(health_file.exists())
+        health_doc = json.loads(health_file.read_text(encoding="utf-8"))
+        self.assertEqual(
+            health_doc["cpu_stat_delta"],
+            {"nr_throttled": 3, "throttled_usec": 15000, "usage_usec": 120000},
+        )
+        self.assertEqual(health_doc["post_chronyc_tracking"]["stratum"], "3")
+
+    def test_systemd_capture_units_preserve_eviction_and_drop_cpu_quota(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        for stream in ("rwa", "crypto", "bulk"):
+            txt = (repo_root / "deploy" / "oasis" / f"aleph-perp-capture-{stream}.service").read_text(encoding="utf-8")
+            self.assertNotIn("CPUQuota=", txt)
+            self.assertIn("Nice=10", txt)
+            self.assertIn("--evict-below-free-gib 16.0", txt)
+            self.assertIn("--quarantine-dir /var/lib/aleph-tx-captures/quarantine", txt)
+        rwa_txt = (repo_root / "deploy" / "oasis" / "aleph-perp-capture-rwa.service").read_text(encoding="utf-8")
+        self.assertIn("11649", rwa_txt)
+        self.assertIn("io:MU", rwa_txt)
+        self.assertIn("-arcus-funding-interval 5m", rwa_txt)
+        self.assertIn("-premium-log-1m", rwa_txt)
+        crypto_txt = (repo_root / "deploy" / "oasis" / "aleph-perp-capture-crypto.service").read_text(encoding="utf-8")
+        self.assertIn("-arcus-funding-interval 5m", crypto_txt)
+        self.assertIn("-premium-log-1m", crypto_txt)
+
+    def test_sd_notify_and_rolling_loop_watchdog_heartbeat(self) -> None:
+        import socket
+        import threading
+        from unittest import mock
+
+        from perp_rolling_runner import sd_notify, sd_notify_address, watchdog_interval_seconds
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NOTIFY_SOCKET", None)
+            self.assertFalse(sd_notify(b"READY=1"))
+
+        self.assertEqual(sd_notify_address("@aleph-rolling"), b"\x00aleph-rolling")
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as td:
+            sock_path = os.path.join(td, "notify.sock")
+            rx = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            rx.bind(sock_path)
+            rx.settimeout(2.0)
+
+            received: list[bytes] = []
+            stop_rx = threading.Event()
+            stopping_received = threading.Event()
+            capture_started = self.root / "capture-started"
+            heartbeat_seen = self.root / "heartbeat-seen"
+
+            def _reader() -> None:
+                while not stop_rx.is_set():
+                    try:
+                        data = rx.recv(128)
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    received.append(data)
+                    if data == b"WATCHDOG=1" and capture_started.exists():
+                        heartbeat_seen.touch()
+                    if data == b"STOPPING=1":
+                        stopping_received.set()
+                        return
+
+            reader_thread = threading.Thread(target=_reader, daemon=True)
+            reader_thread.start()
+
+            fake_bin = self.root / "slow_capture.py"
+            fake_bin.write_text(
+                f"""#!{sys.executable}
+import pathlib, sys, time
+args = sys.argv[1:]
+out_path = pathlib.Path(args[args.index("-output") + 1])
+out_path.touch()
+pathlib.Path({str(capture_started)!r}).touch()
+deadline = time.monotonic() + 8
+while not pathlib.Path({str(heartbeat_seen)!r}).exists():
+    if time.monotonic() >= deadline:
+        sys.exit("watchdog did not reach the notification socket during capture")
+    time.sleep(0.01)
+out_path.write_bytes(b"window-bytes")
+""",
+                encoding="utf-8",
+            )
+            os.chmod(fake_bin, stat.S_IRWXU)
+
+            out_dir = self.root / "bulk"
+            quar_dir = self.root / "quarantine"
+            flywheel_py = self.root / "noop_flywheel.py"
+            flywheel_py.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+
+            try:
+                with mock.patch.dict(os.environ, {"NOTIFY_SOCKET": sock_path, "WATCHDOG_USEC": "4000000"}):
+                    self.assertAlmostEqual(watchdog_interval_seconds(), 2.0, places=6)
+                    summary = run_rolling_loop(
+                        stream_name="bulk",
+                        output_dir=out_dir,
+                        quarantine_dir=quar_dir,
+                        perp_capture_bin=fake_bin,
+                        flywheel_script=flywheel_py,
+                        capture_args=["-binance", "BTCUSDT"],
+                        window_duration="5s",
+                        collector_region="tokyo",
+                        split_role="selection_dev",
+                        remote_dir="",
+                        max_windows=1,
+                        watchdog_interval_secs=0.02,
+                        min_start_free_gib=0,
+                        chronyc_fn=lambda: {"status": "unavailable"},
+                        cpu_stat_fn=lambda: {"status": "unavailable"},
+                    )
+                    self.assertEqual(len(summary["completed_windows"]), 1)
+                    self.assertTrue(stopping_received.wait(timeout=2.0))
+            finally:
+                stop_rx.set()
+                rx.close()
+                reader_thread.join(timeout=2.0)
+
+        self.assertGreaterEqual(len(received), 3, msg=f"received={received!r}")
+        self.assertEqual(received[0], b"READY=1")
+        self.assertIn(b"WATCHDOG=1", received)
+        self.assertEqual(received[-1], b"STOPPING=1")
+
+    def test_systemd_units_notify_watchdog_and_affinity_redlines(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        oasis = repo_root / "deploy" / "oasis"
+        for unit in (
+            "aleph-tx-monitor.service",
+            "aleph-perp-capture-crypto.service",
+            "aleph-perp-capture-rwa.service",
+            "aleph-perp-capture-bulk.service",
+        ):
+            txt = (oasis / unit).read_text(encoding="utf-8")
+            self.assertIn("Type=notify", txt, msg=unit)
+            self.assertIn("WatchdogSec=60s", txt, msg=unit)
+        for stream in ("crypto", "rwa", "bulk"):
+            txt = (oasis / f"aleph-perp-capture-{stream}.service").read_text(encoding="utf-8")
+            self.assertIn("Restart=always", txt)
+
+        feeder_txt = (oasis / "aleph-tx-feeder.service").read_text(encoding="utf-8")
+        self.assertIn("CPUAffinity=0", feeder_txt)
+        self.assertIn("LimitMEMLOCK=infinity", feeder_txt)
+
+        for live_unit in ("aleph-tx-live.service", "aleph-tx-arcus-xyz.service"):
+            txt = (oasis / live_unit).read_text(encoding="utf-8")
+            self.assertIn("CPUAffinity=1", txt, msg=live_unit)
+            self.assertIn("LimitMEMLOCK=infinity", txt, msg=live_unit)
+            self.assertNotIn("Restart=", txt, msg=live_unit)
+
+    def test_start_sd_watchdog_skips_notify_when_liveness_false(self) -> None:
+        import threading
+        import time
+
+        from perp_rolling_runner import start_sd_watchdog
+
+        beats: list[bytes] = []
+        got_beat = threading.Event()
+        alive = {"ok": False}
+
+        def _record_beat(msg: bytes) -> bool:
+            beats.append(msg)
+            got_beat.set()
+            return True
+
+        stop_ev, th = start_sd_watchdog(
+            interval_secs=0.01,
+            notify_fn=_record_beat,
+            liveness_fn=lambda: alive["ok"],
+        )
+        time.sleep(0.05)
+        self.assertEqual(beats, [])
+        alive["ok"] = True
+        self.assertTrue(got_beat.wait(timeout=2.0))
+        stop_ev.set()
+        th.join(timeout=1.0)
+        self.assertGreaterEqual(len(beats), 1)
+
+    def test_intra_window_stall_warns_suppresses_watchdog_and_resets_on_growth(self) -> None:
+        timing_path = self.root / "timing.json"
+        fake_bin = self.root / "fake_stalling_capture.py"
+        fake_bin.write_text(
+            f"""#!{sys.executable}
+import json, pathlib, sys, time
+args = sys.argv[1:]
+out_path = pathlib.Path(args[args.index("-output") + 1])
+out_path.write_bytes(b"init")
+time.sleep(0.08)
+out_path.write_bytes(b"init-grow")
+t_grow = time.monotonic()
+time.sleep(0.55)
+t_exit = time.monotonic()
+pathlib.Path({str(timing_path)!r}).write_text(json.dumps({{"t_grow": t_grow, "t_exit": t_exit}}))
+""",
+            encoding="utf-8",
+        )
+        os.chmod(fake_bin, stat.S_IRWXU)
+        out_dir = self.root / "rwa_stall"
+        quar_dir = self.root / "quar_stall"
+        flywheel_py = self.root / "noop_flywheel.py"
+        flywheel_py.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+
+        import time
+
+        events: list[tuple[float, bytes]] = []
+
+        def _rec_notify(msg: bytes) -> bool:
+            events.append((time.monotonic(), msg))
+            return True
+
+        summary = run_rolling_loop(
+            stream_name="rwa",
+            output_dir=out_dir,
+            quarantine_dir=quar_dir,
+            perp_capture_bin=fake_bin,
+            flywheel_script=flywheel_py,
+            capture_args=["-arcus", "AMZN-USD"],
+            window_duration="3600s",
+            collector_region="tokyo",
+            split_role="selection_dev",
+            remote_dir="",
+            max_windows=1,
+            watchdog_interval_secs=0.02,
+            notify_fn=_rec_notify,
+            stall_warn_secs=0.06,
+            max_intra_window_stall_secs=0.16,
+            chronyc_fn=lambda: {"status": "unavailable"},
+            cpu_stat_fn=lambda: {"status": "unavailable"},
+        )
+        self.assertEqual(len(summary["completed_windows"]), 1)
+        health_files = list(out_dir.glob("*.window_health.json"))
+        self.assertEqual(len(health_files), 1)
+        health = json.loads(health_files[0].read_text(encoding="utf-8"))
+        self.assertGreaterEqual(health["intra_window_stall_warnings"], 1)
+        self.assertGreaterEqual(health["max_intra_window_stall_secs"], 0.16)
+        timing = json.loads(timing_path.read_text(encoding="utf-8"))
+        t_grow = float(timing["t_grow"])
+        t_exit = float(timing["t_exit"])
+        beats_after_grow = [ts for ts, msg in events if msg == b"WATCHDOG=1" and t_grow <= ts < t_exit]
+        self.assertGreaterEqual(len(beats_after_grow), 1)
+        suppressed_beats = [ts for ts in beats_after_grow if ts >= t_grow + 0.35]
+        self.assertEqual(suppressed_beats, [], msg=f"t_grow={t_grow}, beats_after_grow={beats_after_grow}")
+
+    def test_pruned_flywheel_script_falls_back_to_current_symlink_or_skips_cleanly(self) -> None:
+        from unittest import mock
+
+        from perp_rolling_runner import resolve_live_flywheel_script
+
+        old_release_flywheel = self.root / "releases" / "old" / "scripts" / "flywheel_sync.py"
+        current_flywheel = self.root / "current" / "scripts" / "flywheel_sync.py"
+        current_flywheel.parent.mkdir(parents=True)
+        marker = self.root / "shipper_ran.txt"
+        current_flywheel.write_text(
+            f"import pathlib\npathlib.Path({str(marker)!r}).write_text('ok')\n",
+            encoding="utf-8",
+        )
+
+        # When pruned old release disappears, fallback resolves to current live script; if neither exists, returns None.
+        self.assertEqual(resolve_live_flywheel_script(old_release_flywheel, current_flywheel), current_flywheel)
+        self.assertIsNone(resolve_live_flywheel_script(old_release_flywheel, self.root / "missing.py"))
+
+        fake_bin = self.root / "fake_capture.py"
+        self._make_fake_perp_capture(fake_bin, fail_first=False)
+        out_dir = self.root / "bulk"
+        quar_dir = self.root / "quarantine"
+        with mock.patch("perp_rolling_runner.CURRENT_FLYWHEEL_SCRIPT", current_flywheel):
+            summary = run_rolling_loop(
+                stream_name="bulk",
+                output_dir=out_dir,
+                quarantine_dir=quar_dir,
+                perp_capture_bin=fake_bin,
+                flywheel_script=old_release_flywheel,
+                capture_args=["-binance", "BTCUSDT"],
+                window_duration="5s",
+                max_windows=1,
+                chronyc_fn=dict,
+                cpu_stat_fn=dict,
+            )
+        self.assertEqual(len(summary["completed_windows"]), 1)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "ok")
+
+
+if __name__ == "__main__":
+    unittest.main()

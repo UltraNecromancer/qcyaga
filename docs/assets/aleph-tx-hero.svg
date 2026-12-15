@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="300" viewBox="0 0 1120 300" role="img" aria-labelledby="title desc">
+  <title id="title">AlephTX</title>
+  <desc id="desc">Execution and research infrastructure for perpetual markets. An abstract signal trace illustrates streams of events.</desc>
+  <defs>
+    <linearGradient id="background" x2="1" y2="1">
+      <stop stop-color="#0A1018"/>
+      <stop offset="1" stop-color="#101E2C"/>
+    </linearGradient>
+    <radialGradient id="traceLight">
+      <stop stop-color="#57E5C2" stop-opacity=".19"/>
+      <stop offset="1" stop-color="#57E5C2" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mintTrace">
+      <stop stop-color="#57E5C2" stop-opacity="0"/>
+      <stop offset=".22" stop-color="#57E5C2" stop-opacity=".4"/>
+      <stop offset=".68" stop-color="#A0F6DF"/>
+      <stop offset="1" stop-color="#57E5C2" stop-opacity=".47"/>
+    </linearGradient>
+    <linearGradient id="blueTrace">
+      <stop stop-color="#79AAFF" stop-opacity="0"/>
+      <stop offset=".3" stop-color="#79AAFF" stop-opacity=".47"/>
+      <stop offset=".75" stop-color="#79AAFF" stop-opacity=".85"/>
+      <stop offset="1" stop-color="#79AAFF" stop-opacity=".23"/>
+    </linearGradient>
+    <linearGradient id="gridFade">
+      <stop stop-color="white" stop-opacity="0"/>
+      <stop offset=".48" stop-color="white" stop-opacity=".17"/>
+      <stop offset="1" stop-color="white"/>
+    </linearGradient>
+    <pattern id="points" width="21" height="21" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r=".75" fill="#7C9AB3" opacity=".44"/>
+    </pattern>
+    <mask id="gridMask" maskUnits="userSpaceOnUse" x="0" y="0" width="1120" height="300">
+      <rect width="1120" height="300" fill="url(#gridFade)"/>
+    </mask>
+    <clipPath id="edge">
+      <rect width="1120" height="300" rx="24"/>
+    </clipPath>
+    <path id="mainWave" d="M524 214 C616 214 651 115 710 115 S775 198 830 164 C881 133 903 57 966 57 S1054 128 1134 64"/>
+    <path id="lowerWave" d="M537 255 C636 255 671 193 739 193 S824 254 876 220 C931 183 946 127 1003 127 S1089 176 1134 135"/>
+  </defs>
+
+  <g clip-path="url(#edge)">
+    <rect width="1120" height="300" fill="url(#background)"/>
+    <rect width="1120" height="300" fill="url(#points)" mask="url(#gridMask)"/>
+    <ellipse cx="940" cy="124" rx="310" ry="185" fill="url(#traceLight)"/>
+
+    <g fill="none" stroke-width="1.1" opacity=".76">
+      <g stroke="url(#blueTrace)">
+        <use href="#lowerWave" transform="translate(0 -18)" opacity=".39"/>
+        <use href="#lowerWave" transform="translate(0 -9)" opacity=".64"/>
+        <use href="#lowerWave"/>
+        <use href="#lowerWave" transform="translate(0 9)" opacity=".77"/>
+        <use href="#lowerWave" transform="translate(0 18)" opacity=".58"/>
+        <use href="#lowerWave" transform="translate(0 27)" opacity=".39"/>
+      </g>
+      <g stroke="url(#mintTrace)">
+        <use href="#mainWave" transform="translate(0 -28)" opacity=".22"/>
+        <use href="#mainWave" transform="translate(0 -21)" opacity=".37"/>
+        <use href="#mainWave" transform="translate(0 -14)" opacity=".58"/>
+        <use href="#mainWave" transform="translate(0 -7)" opacity=".79"/>
+        <use href="#mainWave" transform="translate(0 7)" opacity=".79"/>
+        <use href="#mainWave" transform="translate(0 14)" opacity=".62"/>
+        <use href="#mainWave" transform="translate(0 21)" opacity=".43"/>
+        <use href="#mainWave" transform="translate(0 28)" opacity=".25"/>
+      </g>
+    </g>
+
+    <g fill="none" stroke-width="2">
+      <use href="#lowerWave" stroke="url(#blueTrace)"/>
+      <use href="#mainWave" stroke="url(#mintTrace)"/>
+    </g>
+    <g fill="none" stroke-width="1" stroke-dasharray="2 5">
+      <path d="M710 59 V172 M966 21 V97" stroke="#57E5C2" opacity=".38"/>
+      <path d="M739 170 V232 M1003 101 V166" stroke="#79AAFF" opacity=".43"/>
+    </g>
+
+    <g fill="#0A1018" stroke-width="1.5">
+      <circle cx="710" cy="115" r="5" stroke="#57E5C2"/>
+      <circle cx="966" cy="57" r="5" stroke="#A0F6DF"/>
+      <circle cx="739" cy="193" r="4" stroke="#79AAFF"/>
+      <circle cx="1003" cy="127" r="4" stroke="#79AAFF"/>
+    </g>
+  </g>
+  <rect x=".5" y=".5" width="1119" height="299" rx="23.5" fill="none" stroke="#8CA6BB" stroke-opacity=".24"/>
+
+  <g font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
+    <text x="55" y="156" font-size="108" font-weight="700" letter-spacing="-5" fill="#F2F8FC">AlephTX</text>
+    <text x="62" y="206" font-size="28" font-weight="500" fill="#CBDAE7">Execution and research infrastructure</text>
+    <text x="62" y="241" font-size="28" font-weight="400" fill="#A9BCCE">for perpetual markets</text>
+  </g>
+</svg>

@@ -1,0 +1,247 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+//! Bounded fail-closed Arcus fill VWAP resolution across `/v1/fills` indexing lag.
+
+use super::super::{compute_arcus_order_vwap, is_arcus_order_open, terminal_arcus_order_fill};
+use crate::exchanges::arcus::{
+    Account as ArcusAccount, ArcusInfo, Fill as ArcusFill, HistoryWindow, Side as ArcusSide,
+};
+use crate::runtime::venue_port::{OrderTimeInForce, VenueOrderReq, VenueOrderStatus};
+use rust_decimal::Decimal;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+use tokio::time::{Instant, timeout_at};
+
+const ARCUS_FILL_VWAP_POLL_BACKOFF_MS: [u64; 4] = [0, 35, 75, 150];
+const ARCUS_FILL_VWAP_TOTAL_BUDGET: Duration = Duration::from_millis(1_000);
+pub(super) const ARCUS_RECEIPT_POLL_BACKOFF_MS: [u64; 6] = [0, 35, 75, 150, 300, 500];
+pub(super) const ARCUS_RECEIPT_POLL_TOTAL_BUDGET: Duration = Duration::from_millis(2_000);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ArcusReceiptPollOutcome {
+    Terminal(VenueOrderStatus, Decimal),
+    Resting,
+    Uncertain(&'static str),
+}
+
+/// Poll `/v1/order/{oid}` within a strict shared wall-clock budget, stopping immediately on HTTP
+/// 429 or non-408 client errors so rate-limit storms are never amplified.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn poll_arcus_order_receipt_with_budget(
+    info: &ArcusInfo,
+    account: &ArcusAccount,
+    req: &VenueOrderReq,
+    oid: &str,
+    market_id: u16,
+    qty: Decimal,
+    px: Decimal,
+    backoff_ms: &[u64],
+    total_budget: Duration,
+) -> ArcusReceiptPollOutcome {
+    if oid.trim().is_empty() || backoff_ms.is_empty() {
+        return ArcusReceiptPollOutcome::Uncertain("arcus_receipt_requires_reconcile");
+    }
+    let deadline = Instant::now() + total_budget;
+    let mut reason = "arcus_receipt_requires_reconcile";
+    for &delay_ms in backoff_ms {
+        if delay_ms > 0 {
+            let sleep_dur = Duration::from_millis(delay_ms);
+            if deadline.saturating_duration_since(Instant::now()) <= sleep_dur {
+                reason = "arcus_receipt_budget_exhausted";
+                break;
+            }
+            tokio::time::sleep(sleep_dur).await;
+        }
+        let fetched = match timeout_at(deadline, info.order(account, oid)).await {
+            Ok(res) => res,
+            Err(_) => {
+                reason = "arcus_receipt_budget_exhausted";
+                break;
+            }
+        };
+        match fetched {
+            Ok(Some(ord)) => {
+                if let Some((status, filled)) =
+                    terminal_arcus_order_fill(&ord, req, oid, market_id, qty, px)
+                {
+                    return ArcusReceiptPollOutcome::Terminal(status, filled);
+                }
+                if req.tif == OrderTimeInForce::PostOnly
+                    && is_arcus_order_open(&ord, req, oid, market_id, qty, px)
+                {
+                    return ArcusReceiptPollOutcome::Resting;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let (retryable, err_kind) = classify_arcus_http_fetch_err(&err);
+                if !retryable {
+                    reason = match err_kind {
+                        "fills_rate_limited" => "arcus_receipt_rate_limited",
+                        _ => "arcus_receipt_client_error",
+                    };
+                    break;
+                }
+            }
+        }
+    }
+    ArcusReceiptPollOutcome::Uncertain(reason)
+}
+
+pub(super) async fn resolve_fill_vwap(
+    info: &ArcusInfo,
+    account: &ArcusAccount,
+    market_id: u16,
+    order_id: &str,
+    filled_qty: Decimal,
+) -> Option<Decimal> {
+    resolve_fill_vwap_with_backoff(
+        info,
+        account,
+        market_id,
+        order_id,
+        filled_qty,
+        &ARCUS_FILL_VWAP_POLL_BACKOFF_MS,
+        ARCUS_FILL_VWAP_TOTAL_BUDGET,
+    )
+    .await
+}
+
+pub(super) async fn resolve_fill_vwap_with_backoff(
+    info: &ArcusInfo,
+    account: &ArcusAccount,
+    market_id: u16,
+    order_id: &str,
+    filled_qty: Decimal,
+    backoff_ms: &[u64],
+    total_budget: Duration,
+) -> Option<Decimal> {
+    if order_id.trim().is_empty() || filled_qty <= Decimal::ZERO || backoff_ms.is_empty() {
+        return None;
+    }
+    let deadline = Instant::now() + total_budget;
+    let win = HistoryWindow {
+        limit: Some(100),
+        ..HistoryWindow::default()
+    };
+    let mut observed = HashMap::new();
+    let mut attempts = 0usize;
+    let mut reason = "fills_incomplete_after_backoff";
+    for &delay_ms in backoff_ms {
+        if delay_ms > 0 {
+            let sleep_dur = Duration::from_millis(delay_ms);
+            if deadline.saturating_duration_since(Instant::now()) <= sleep_dur {
+                reason = "fills_budget_exhausted";
+                break;
+            }
+            tokio::time::sleep(sleep_dur).await;
+        }
+        attempts += 1;
+        let fetched =
+            match timeout_at(deadline, info.fills_scoped(account, &win, Some(market_id))).await {
+                Ok(res) => res,
+                Err(_) => {
+                    reason = "fills_budget_exhausted";
+                    break;
+                }
+            };
+        match fetched {
+            Ok(fills) => {
+                let Some(snapshot_qty) = observe_arcus_fill_snapshot(
+                    &fills,
+                    order_id,
+                    market_id,
+                    filled_qty,
+                    &mut observed,
+                ) else {
+                    reason = "fills_inconsistent";
+                    break;
+                };
+                if snapshot_qty == filled_qty {
+                    if let Some(vwap) =
+                        compute_arcus_order_vwap(&fills, order_id, market_id, filled_qty)
+                    {
+                        return Some(vwap);
+                    }
+                    reason = "fills_inconsistent";
+                    break;
+                }
+                reason = "fills_incomplete_after_backoff";
+            }
+            Err(err) => {
+                let (retryable, err_reason) = classify_arcus_http_fetch_err(&err);
+                reason = err_reason;
+                if !retryable {
+                    break;
+                }
+            }
+        }
+    }
+    tracing::warn!(
+        attempts,
+        reason,
+        "arcus fill VWAP unavailable; preserving fail-closed avg_fill_price=None"
+    );
+    None
+}
+
+/// Validates each `/v1/fills` snapshot against the immutable scoped fills already observed in
+/// this retry loop. The union enforces cross-poll consistency (no price/size/side mutation or
+/// disappearing fills whose union would exceed `expected_filled`), while VWAP still requires a
+/// single complete authoritative snapshot (`snapshot_qty == expected_filled`).
+fn observe_arcus_fill_snapshot(
+    fills: &[ArcusFill],
+    order_id: &str,
+    market_id: u16,
+    expected_filled: Decimal,
+    observed: &mut HashMap<String, (ArcusSide, Decimal, Decimal)>,
+) -> Option<Decimal> {
+    let mut snapshot = HashSet::new();
+    let mut snapshot_qty = Decimal::ZERO;
+    for fill in fills
+        .iter()
+        .filter(|f| f.order_id == order_id && f.market_id == market_id)
+    {
+        if fill.trade_id.trim().is_empty()
+            || fill.size <= Decimal::ZERO
+            || fill.price <= Decimal::ZERO
+        {
+            return None;
+        }
+        let evidence = (fill.side, fill.size, fill.price);
+        if let Some(prior) = observed.get(&fill.trade_id) {
+            if *prior != evidence {
+                return None;
+            }
+        } else {
+            observed.insert(fill.trade_id.clone(), evidence);
+        }
+        if snapshot.insert(fill.trade_id.as_str()) {
+            snapshot_qty = snapshot_qty.checked_add(fill.size)?;
+        }
+    }
+
+    let (mut side, mut qty, mut notional) = (None, Decimal::ZERO, Decimal::ZERO);
+    for &(fill_side, size, price) in observed.values() {
+        if fill_side != *side.get_or_insert(fill_side) {
+            return None;
+        }
+        qty = qty.checked_add(size)?;
+        notional = notional.checked_add(size.checked_mul(price)?)?;
+    }
+    (qty <= expected_filled).then_some(snapshot_qty)
+}
+
+fn classify_arcus_http_fetch_err(err: &anyhow::Error) -> (bool, &'static str) {
+    match err
+        .downcast_ref::<reqwest::Error>()
+        .and_then(reqwest::Error::status)
+    {
+        Some(reqwest::StatusCode::TOO_MANY_REQUESTS) => (false, "fills_rate_limited"),
+        Some(status)
+            if status.is_client_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT =>
+        {
+            (false, "fills_client_error")
+        }
+        _ => (true, "fills_fetch_error"),
+    }
+}
